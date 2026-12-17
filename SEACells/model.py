@@ -45,6 +45,8 @@ class SEACellsModel:
         l2_penalty: float = 0,
         max_franke_wolfe_iters: int = 50,
         dtype=np.float32,
+        incremental_fw: bool = False,
+        fw_refresh: int = 0,
     ):
         """Create a SEACells model.
 
@@ -60,6 +62,12 @@ class SEACellsModel:
         :param l2_penalty: (float) L2 penalty in the A update.
         :param max_franke_wolfe_iters: (int) Frank-Wolfe inner iterations for A and B.
         :param dtype: numpy dtype used for kernel construction (default float32).
+        :param incremental_fw: (bool) carry the products the Frank-Wolfe gradients
+            need forward with rank-one updates instead of recomputing them in every
+            inner step (see ``_updateA`` and ``_updateB``). The iterates are the same
+            in exact arithmetic; only the rounding of the carried products differs.
+        :param fw_refresh: (int) with ``incremental_fw``, recompute those products
+            from scratch every this many inner steps (0: never).
         """
         print("Welcome to SEACells!" + (" [GPU]" if use_gpu else ""))
         self.ad = ad
@@ -94,6 +102,8 @@ class SEACellsModel:
         self.n_neighbors = n_neighbors
 
         self.max_FW_iter = max_franke_wolfe_iters
+        self.incremental_fw = incremental_fw
+        self.fw_refresh = int(fw_refresh)
         self.verbose = verbose
         self.l2_penalty = l2_penalty
 
@@ -118,6 +128,21 @@ class SEACellsModel:
         if self.use_gpu:
             return self.xp.asnumpy(x)
         return np.asarray(x)
+
+    def _K_dot(self, X):
+        """``K @ X`` for a dense ``X`` (n x k) with few non-zeros per column.
+
+        After any Frank-Wolfe update, ``A`` and ``B`` hold at most
+        ``max_franke_wolfe_iters`` non-zeros per column: the first step has ``f = 1``
+        and replaces the matrix with one-hot columns, and every later step adds one
+        vertex. On the CPU, SciPy's sparse x sparse product sums each entry over the
+        row of ``K`` in the same order as its sparse x dense product and skips only
+        exact zeros, so the result is bitwise identical, at a cost of about
+        ``nnz(K)`` instead of ``nnz(K) * k``. On the GPU the dense product is kept.
+        """
+        if self.use_gpu:
+            return self.K.dot(X)
+        return (self.K @ self.sp.csr_matrix(X)).toarray()
 
     def _knn(self, X, k):
         """Exact k-nearest-neighbors on the active backend.
@@ -409,18 +434,37 @@ class SEACellsModel:
         n, k = B.shape
         A = A_prev
 
-        t2 = (self.K.dot(B)).T  # (k, n)
+        t2 = (self._K_dot(B)).T  # (k, n)
         t1 = t2.dot(B)  # (k, k)
 
         cols = xp.arange(n)
+        Q = t1.dot(A)  # (k, n)
         t = 0
         while t < self.max_FW_iter:
-            G = 2.0 * (t1.dot(A) - t2) - self.l2_penalty * A
+            G = 2.0 * (Q - t2) - self.l2_penalty * A
             amins = xp.argmin(G, axis=0)
             f = 2.0 / (t + 2.0)
             A = (1.0 - f) * A
             A[amins, cols] += f
             t += 1
+            if t == self.max_FW_iter:
+                break
+            refresh = self.fw_refresh and t % self.fw_refresh == 0
+            if not self.incremental_fw or refresh:
+                Q = t1.dot(A)
+                continue
+            # A moved to (1 - f) A + f e_amins, so t1 @ A moves to
+            # (1 - f) t1 @ A + f t1[:, amins]. While a column is still the vertex it
+            # picked first, set it exactly, as t1 @ A computes it for a one-hot column:
+            # while B is one-hot, an archetype's own cell has an exactly zero gradient
+            # for every archetype, a tie argmin breaks by index, and a carried-forward
+            # value an ulp off would break it differently.
+            if t == 1:
+                first, single = amins, xp.ones(n, dtype=bool)
+            else:
+                single &= amins == first
+            Q = (1.0 - f) * Q + f * t1[:, amins]
+            Q[:, single] = t1[:, amins[single]] * A[amins[single], cols[single]]
         return A
 
     def _updateB(self, A, B_prev):
@@ -433,16 +477,26 @@ class SEACellsModel:
         k, n = A.shape
         B = B_prev
         t1 = A.dot(A.T)
-        t2 = self.K.dot(A.T)
+        t2 = self._K_dot(A.T)
         cols = xp.arange(k)
+        P = self._K_dot(B).dot(t1)  # (n, k)
         t = 0
         while t < self.max_FW_iter:
-            G = 2.0 * (self.K.dot(B).dot(t1) - t2)
+            G = 2.0 * (P - t2)
             amins = xp.argmin(G, axis=0)
             f = 2.0 / (t + 2.0)
             B = (1.0 - f) * B
             B[amins, cols] += f
             t += 1
+            if t == self.max_FW_iter:
+                break
+            refresh = self.fw_refresh and t % self.fw_refresh == 0
+            if not self.incremental_fw or refresh:
+                P = self._K_dot(B).dot(t1)
+            else:
+                # B moved to (1 - f) B + f e_amins, so K @ B @ t1 moves to
+                # (1 - f) K @ B @ t1 + f K[:, amins] @ t1, and K is symmetric
+                P = (1.0 - f) * P + f * (self.K[amins].T @ t1)
         return B
 
     # ------------------------------------------------------------------ #
@@ -463,7 +517,7 @@ class SEACellsModel:
         if A is None or B is None:
             raise RuntimeError("Either assignment matrix A or archetype matrix B is None.")
 
-        KB = self.K.dot(B)  # (n, k)
+        KB = self._K_dot(B)  # (n, k)
         cross = float(self._to_host((KB * A.T).sum()))
         C = B.T.dot(KB)  # (k, k) = B^T K B
         D = A.dot(A.T)  # (k, k) = A A^T
