@@ -3,7 +3,6 @@ import os
 import numpy as np
 import pandas as pd
 import scanpy as sc
-from IPython.display import display
 
 _ROOT = os.path.abspath(os.path.dirname(__file__))
 
@@ -59,7 +58,7 @@ def chromVAR_R(outdir):
         ["Rscript", get_Rscript("chromVAR.R"), outdir], stdout=subprocess.PIPE
     )
     print("Executing command:", " ".join(["Rscript", "run_chromVAR.R", outdir]))
-    display(result.stdout.decode("utf-8"))
+    print(result.stdout.decode("utf-8"))
 
     deviations = pd.read_csv(outdir + "deviations.csv", index_col=[0])
     variability = pd.read_csv(outdir + "variability.csv", index_col=[0])
