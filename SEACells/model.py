@@ -203,6 +203,8 @@ class SEACellsModel:
         diff = Xb[r] - Xb[c]
         sq = (diff * diff).sum(axis=1)
         denom = sigma[r] * sigma[c]
+        # a cell with k // 2 or more exact copies has a zero bandwidth: keep 0 / 0 out
+        denom = xp.where(denom > 0, denom, xp.finfo(denom.dtype).eps)
         vals = xp.exp(-sq / denom)
 
         M = sp.csr_matrix((vals, (r, c)), shape=(n, n))
